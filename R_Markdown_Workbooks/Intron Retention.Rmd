@@ -1,0 +1,157 @@
+---
+title: "IR Analysis"
+author: "James Russ-Silsby"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Load required pacakages
+
+```{r requirements}
+library(SpliceWiz)
+library(tidyverse)
+
+setSWthreads(8)
+```
+
+## Build SpliceWiz Reference
+
+```{r reference}
+ref_path <- file.path(getwd(), "Reference")
+buildRef(
+    reference_path = ref_path,
+    fasta = paste(ref_path,"GRCh38.p14.genome.fa",sep = "/"),
+    gtf = paste(ref_path,"gencode.v47.annotation.gtf",sep = "/"),
+    ontologySpecies = "Homo sapiens"
+)
+```
+
+## Read bam files and process with SpliceWiz
+
+```{r bams}
+bams <- read.delim("samples.txt")
+bam_path <- file.path(getwd(), "bam_files")
+pb_path <- file.path(getwd(), "pb_output")
+bamfiles = paste(bam_path,bams$bam_path,sep = "/")
+processBAM(
+    bamfiles = bamfiles,
+    sample_names = bams$`EX_Number`,
+    reference_path = ref_path,
+    output_path = pb_path
+)
+```
+
+## load in SpliceWiz output
+
+```{r load_SW_output}
+expr <- findSpliceWizOutput(pb_path)
+```
+
+## Compile SliceWiz splicing events into sextended summarized experiment object
+
+```{r compile_SW_to_NxtSE}
+nxtse_path <- file.path(getwd(), "NxtSE_output")
+collateData(
+    Experiment = expr,
+    reference_path = ref_path,
+    output_path = nxtse_path
+)
+
+se <- makeSE(nxtse_path)
+```
+
+## Annotate summarized experiment object with sample condition
+
+```{r anno_se}
+conditions <- bams$condition
+
+names(conditions) <- bams$EX_Number
+
+colData(se)$condition <- conditions[rownames(colData(se))]
+```
+
+## Filter splicing events to high confidence
+
+```{r filter_se}
+se.filtered <- se[applyFilters(se),]
+```
+
+## Run differential splicing analysis for all RNU6ATAC patient and RNU4ATAC patient comparisons with other groups
+
+```{r diff_splice}
+all_groups <- unique(bams$condition)
+
+affected <- c("RNU4ATAC_affected", "RNU6ATAC_affected")
+
+other_groups <- setdiff(all_groups, affected)
+
+for (nom in affected) {
+  for (denom in other_groups) {
+    res_edgeR <- ASE_edgeR(
+        se = se.filtered,
+        test_factor = "condition",
+        test_nom = nom,
+        test_denom = denom
+    )
+    
+    res_edgeR.filtered <- res_edgeR[res_edgeR$abs_deltaPSI > 0.05,]
+    write_tsv(res_edgeR %>% filter(FDR <0.05 & EventType =="IR") %>% 
+    mutate(Gene = str_extract(EventName,"^[\\w_\\.-]+")) %>% 
+      relocate(Gene, .before = "EventName"), paste0(nom,"_vs_",denom,"_IR.txt"))
+  }
+}
+
+```
+
+## Plot heatmap of intron retention RNU4ATAC and RNU6ATAC vs controls
+
+``` {r heatmap}
+bams$grouped_condition <- ifelse(bams$condition %in% affected,"RNU4ATAC_RNU6ATAC_affected",bams$condition)
+
+res_edgeR <- ASE_edgeR(
+    se = se.filtered,
+    test_factor = "grouped_condition",
+    test_nom = "RNU4ATAC_RNU6ATAC_affected",
+    test_denom = "healthy_control"
+)
+
+mat <- makeMatrix(
+    se.filtered,
+    event_list = filter(res_edgeR,EventType == "IR") %>% filter(FDR<0.05) %>% pull(EventName) %>% .[1:25] ,
+    method = "PSI"
+)
+
+rownames(mat) <- str_extract(rownames(mat),"^[\\w_\\.-]+")
+
+anno_col_df <- as.data.frame(colData(se.filtered))
+
+anno_col_df <- anno_col_df[, 1, drop=FALSE]
+
+pheatmap(mat, annotation_col = anno_col_df,cluster_rows = F, color = colorRampPalette(c("white", "darkred"))(100), border_color = NA)
+
+```
+
+## Plot intron coverage
+
+```{r coverage}
+dataObj <- getCoverageData(se, Gene = "CTNNBL1", tracks = colnames(se))
+plotObj_group <- getPlotObject(
+    dataObj,
+    Event = "CTNNBL1/ENST00000361383.11_Intron4/clean",
+    condition = "condition",
+    tracks = unique(bams$condition) 
+)
+
+p <- plotView(
+    plotObj_group,
+    centerByEvent = TRUE,
+    trackList = list(unique(bams$condition)) 
+) 
+
+p[[1]] <- p[[1]] + ggplot2::labs(y = "Normalised Coverage")
+p 
+```

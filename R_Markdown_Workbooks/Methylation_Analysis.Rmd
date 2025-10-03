@@ -1,0 +1,107 @@
+---
+title: "Methylation analysis"
+author: "James Russ-Silsby"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Load in required packages
+
+```{r requirements}
+library(ggplot2)
+library(tidyverse)
+library(minfi)
+library(sesame)
+library(sva)
+library(limma)
+library(ggpubr)
+```
+
+## Load in data
+
+```{r import_data}
+pheno <-  read_csv("samples.csv")
+
+myTargets <- pheno %>% dplyr::select(Sample_Name,Sentrix_ID,Sentrix_Position,ArrayType,Basename)
+
+removeSexChromosomes <- function(mSet, chrToRemove = c("chrX", "chrY")) {
+  gSet <- mapToGenome(mSet)
+  keepAutosomal <- !(seqnames(rowRanges(gSet)) %in% chrToRemove)
+  gSet_noSex <- gSet[keepAutosomal, ]
+  return(gSet_noSex)
+}
+
+rgSet_epic   <- read.metharray.exp(targets = myTargets[myTargets$ArrayType=="EPIC",], extended = TRUE)
+
+dat <- preprocessRaw(rgSet_epic)
+
+mSetSq <- preprocessSWAN(rgSet_epic, mSet = dat, verbose = TRUE)
+mSetSq <- removeSexChromosomes(mSetSq)
+
+rgSet_epicv2 <- read.metharray.exp(targets = myTargets[myTargets$ArrayType=="EPICv2",], extended = TRUE)
+
+datv2 <- preprocessRaw(rgSet_epicv2)
+
+mSetSq_v2 <- preprocessSWAN(rgSet_epicv2, mSet = datv2, verbose = TRUE)
+mSetSq_v2 <- removeSexChromosomes(mSetSq_v2)
+```
+
+## Liftover and merge data
+
+``` {r liftover}
+lifted_mSetSq_v2 <- mLiftOver(names(mSetSq_v2),"EPIC", return_mapping=TRUE)
+
+p_map <- setNames(lifted_mSetSq_v2$ID_target, lifted_mSetSq_v2$ID_source)
+
+symbols <- p_map[names(mSetSq_v2)]
+
+has_symbol <- !is.na(symbols)
+
+symbols_subset <- symbols[has_symbol]
+
+names(mSetSq_v2)[has_symbol] <- make.names(symbols_subset, unique=TRUE)
+
+commonNames <- intersect(names(mSetSq_v2), names(mSetSq))
+
+mSetSq_v2_unified <- mSetSq_v2[commonNames]
+
+mSetSq_unified    <- mSetSq[commonNames]
+
+betas_epic   <- getBeta(mSetSq_unified)
+
+betas_epicv2 <- getBeta(mSetSq_v2_unified)
+
+betas_combined <- cbind(betas_epicv2, betas_epic)
+```
+
+``` {r batch_correction}
+betas_to_mvals <- function(b) log2(b / (1 - b))
+
+mvals_to_betas <- function(m) 2^m / (1 + 2^m)
+
+eps <- 1e-5
+
+betas_bounded <- pmin(pmax(betas_combined, eps), 1 - eps)
+
+mVals_combined <- betas_to_mvals(betas_bounded)
+
+batch <- factor(pheno$ArrayType)
+
+mVals_combat <- ComBat(dat = mVals_combined,
+                       batch = batch,
+                       mod = NULL, 
+                       par.prior = TRUE, 
+                       prior.plots = FALSE)
+
+betas_combat   <- mvals_to_betas(mVals_combat)
+```
+
+## Blood Cell Deconvolution
+
+Deconvolution was performed on the resultant beta values using the proprietory tool from Salas et al. (PMID: 35140201).
+
+Instructions for btaining a license for the software are available on their github at https://github.com/immunomethylomics/FlowSorted.BloodExtended.EPIC or through the Technology Transfer Office Technology.Transfer@dartmouth.edu.

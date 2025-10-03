@@ -1,0 +1,317 @@
+---
+title: "RNASeq WGCNA Analysis"
+author: "James Russ-Silsby"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Load Required Packages
+
+```{r requirements}
+library(tidyverse)
+library(WGCNA)
+library(limma)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(patchwork)
+library(scales)
+
+threads_to_use <- 8
+```
+
+## Load Data
+
+```{r load_data}
+metadata <- read.delim("metadata.txt", header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+expr_list <- list()
+
+for(i in seq_len(nrow(metadata))) {
+  sample_path <- metadata$file_path[i]
+  sample_name <- metadata$sample_name[i]
+  
+  sample_df <- read.delim(sample_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+  
+  sample_df <- sample_df[, c("gene_id", "TPM")]
+  
+  colnames(sample_df)[2] <- sample_name
+  
+  expr_list[[i]] <- sample_df
+}
+
+expr_mat <- reduce(expr_list, full_join, by = "gene_id")
+
+rownames(expr_mat) <- expr_mat$gene_id
+
+expr_mat$gene_id <- NULL
+
+expr_mat[is.na(expr_mat)] <- 0
+
+rownames(expr_mat) <- sub("\\..*$", "", rownames(expr_mat))
+```
+
+## Log2 transform TPM values
+
+```{r normalize_expr}
+log2_TPM <- log2(expr_mat + 1)
+```
+
+## Filter low variance/lowly expressed genes
+
+```{r filter_var_epr}
+filter_expr <- log2_TPM[rowSums(expr_mat > 1) >= 0.2 * ncol(expr_mat), ]
+
+gene_vars <- apply(filter_expr, 1, var)
+
+filter_expr <- filter_expr[gene_vars >= quantile(gene_vars,0.75), ]
+
+datExpr <- t(filter_expr)
+
+dim(datExpr)
+```
+
+## Determine appropriate soft power (elbow method)
+
+``` {r soft_power}
+powers <- c(1:10, seq(12, 20, 2))
+sft <- pickSoftThreshold(datExpr, powerVector = powers, networkType = "signed", verbose = 5)
+
+plot(sft$fitIndices[,1], -sign(sft$fitIndices[,3])*sft$fitIndices[,2], type="n",
+     xlab="Soft Threshold (power)", ylab="Scale Free Topology Model Fit (signed R^2)")
+text(sft$fitIndices[,1], -sign(sft$fitIndices[,3])*sft$fitIndices[,2],
+     labels=powers, cex=0.7, col="red")
+```
+
+## Initial WGCNA Clustering 
+
+``` {r cluster_initial}
+softPower <- 6
+
+adjacency <- adjacency(datExpr, power = softPower, type = "signed")
+
+TOM <- TOMsimilarity(adjacency, TOMType = "signed")
+
+dissTOM <- 1 - TOM
+
+geneTree <- hclust(as.dist(dissTOM), method = "average")
+
+dynamicModules <- cutreeDynamic(dendro = geneTree, distM = dissTOM,
+                                deepSplit = 2, pamRespectsDendro = FALSE,
+                                minClusterSize = 30)
+
+moduleColors <- labels2colors(dynamicModules)
+
+plotDendroAndColors(geneTree, moduleColors, "Dynamic Tree Cut",
+                    dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05)
+
+```
+
+## Merge similar clusters
+
+```{r cluster_merge}
+MEs <- moduleEigengenes(datExpr, colors = moduleColors)$eigengenes
+
+MEDiss <- 1 - cor(MEs)
+
+METree <- hclust(as.dist(MEDiss), method = "average")
+
+plot(METree, main = "Clustering of Module Eigengenes")
+
+mergeThreshold <- 0.25
+
+mergeResult <- mergeCloseModules(datExpr, moduleColors, cutHeight = mergeThreshold, verbose = 3)
+
+mergedColors <- mergeResult$colors
+
+mergedMEs    <- mergeResult$newMEs
+
+plotDendroAndColors(geneTree, cbind(moduleColors, mergedColors),
+                    c("Original", "Merged"),
+                    dendroLabels = FALSE, hang = 0.03)
+```
+
+## One-hot encode sample conditions
+
+```{r OH_encode}
+traits <- model.matrix(~ 0 + condition, data = metadata)
+
+colnames(traits) <- gsub("condition", "", colnames(traits))
+
+rownames(traits) <- metadata$sample_name
+
+traits <- traits[rownames(datExpr), ]
+```
+
+## Correlate gene modules with traits
+
+```{r}
+moduleTraitCor <- cor(mergedMEs, traits, use = "p")
+
+moduleTraitP   <- corPvalueStudent(moduleTraitCor, nrow(datExpr))
+
+textMatrix <- paste0(signif(moduleTraitCor, 2), "\n(",
+                     signif(moduleTraitP, 1), ")")
+
+par(mar = c(14, 8, 12, 2))  # bottom, left, top, right
+
+labeledHeatmap(Matrix = moduleTraitCor,
+               xLabels = colnames(traits),
+               yLabels = names(mergedMEs),
+               ySymbols = names(mergedMEs),
+               colorLabels = FALSE,
+               colors = blueWhiteRed(50),
+               textMatrix = textMatrix,
+               main = "Module–Trait Relationships")
+```
+
+## Perform GO and KEGG analysis of Modules
+
+``` {r go_kegg}
+# Get the list of unique modules (skip "grey" which represents unassigned genes)
+modules <- unique(mergedColors)
+
+modules <- modules[modules != "grey"]
+
+resultsGO <- list()
+resultsKEGG <- list()
+
+for(mod in modules) {
+  
+  genes_mod <- colnames(datExpr)[mergedColors == mod]
+  
+  entrez_ids <- mapIds(org.Hs.eg.db, keys = genes_mod,
+                       column = "ENTREZID", keytype = "SYMBOL", multiVals = "first")
+
+  entrez_ids <- na.omit(entrez_ids)
+  
+  ego <- enrichGO(gene         = entrez_ids,
+                  OrgDb        = org.Hs.eg.db,
+                  keyType      = "ENTREZID",
+                  ont          = "BP",
+                  pAdjustMethod = "BH",
+                  #qvalueCutoff  = 1,
+                  #pvalueCutoff  = 1,
+                  readable      = TRUE)
+  
+  resultsGO[[mod]] <- ego
+  
+  ekegg <- enrichKEGG(gene         = entrez_ids,
+                      organism     = "hsa",
+                      pAdjustMethod = "BH",
+                      #qvalueCutoff  = 1,
+                      #pvalueCutoff  = 1,
+  )
+  
+  resultsKEGG[[mod]] <- ekegg
+  
+  cat("Module:", mod, "\n")
+  print(summary(ego)[1:5, ])  # top 5 GO terms
+  print(summary(ekegg)[1:5, ])  # top 5 KEGG pathways
+  cat("\n---------------------------------\n")
+}
+
+for(mod in names(resultsGO)){
+   go_df <- as.data.frame(resultsGO[[mod]])
+   write.csv(go_df, file = paste0("GO_enrichment_module_", mod, ".csv"), row.names = FALSE)
+}
+
+for(mod in names(resultsKEGG)){
+   kegg_df <- as.data.frame(resultsKEGG[[mod]])
+   write.csv(kegg_df, file = paste0("KEGG_enrichment_module_", mod, ".csv"), row.names = FALSE)
+}
+
+```
+
+## Plot GO and KEGG for significant modules
+
+```{r}
+plot_data_GO <- bind_rows(lapply(names(resultsGO), function(mod) {
+  df <- as.data.frame(resultsGO[[mod]])
+  if(nrow(df) > 0) {
+    df$Module <- mod
+    return(df)
+  }
+}))
+
+plot_data_GO <- plot_data_GO %>% 
+  mutate(logP = -log10(p.adjust),
+         FoldEnrichment = as.numeric(FoldEnrichment)) 
+
+top_terms_GO <- plot_data_GO %>%
+  group_by(Module) %>%
+  arrange(p.adjust) %>%
+  slice_head(n = 10) %>%
+  ungroup()
+
+top_terms_GO_yellow <- top_terms_GO %>% filter(Module == "yellow")
+top_terms_GO_red    <- top_terms_GO %>% filter(Module == "red")
+
+plot_data_KEGG <- bind_rows(lapply(names(resultsKEGG), function(mod) {
+  df <- as.data.frame(resultsKEGG[[mod]])
+  if(nrow(df) > 0) {
+    df$Module <- mod
+    return(df)
+  }
+}))
+
+plot_data_KEGG <- plot_data_KEGG %>% 
+  mutate(logP = -log10(p.adjust),
+         FoldEnrichment = as.numeric(FoldEnrichment)) 
+
+top_terms_KEGG <- plot_data_KEGG %>%
+  group_by(Module) %>%
+  arrange(p.adjust) %>%
+  slice_head(n = 10) %>%
+  ungroup()
+
+top_terms_KEGG_yellow <- top_terms_KEGG %>% filter(Module == "yellow")
+top_terms_KEGG_red    <- top_terms_KEGG %>% filter(Module == "red")
+
+combined_data <- bind_rows(top_terms_GO, top_terms_KEGG)
+
+global_color_limits <- c(0,25)
+
+
+global_size_limits  <- range(combined_data$Count, na.rm = TRUE)
+
+global_logP_lower <- 0
+global_logP_upper <- 25
+
+plot_enrichment <- function(data, title, wrap_width = 30) {
+  ggplot(data, aes(x = reorder(Description, logP), y = logP)) +
+    geom_point(aes(size = Count, color = FoldEnrichment)) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dotted", color = "red") +
+    # Set unified y scale (which will be horizontal after coord_flip)
+    scale_y_continuous(limits = c(global_logP_lower, global_logP_upper)) +
+    coord_flip() +
+    scale_x_discrete(labels = function(x) str_wrap(x, width = wrap_width)) +
+    labs(x = "Term", y = "-log10(p.adjust)",
+         title = title,
+         color = "Fold Enrichment", size = "Gene Count") +
+    theme_bw()+
+    scale_color_gradient(low = "blue", high = "red", 
+                         limits = global_color_limits, oob = squish) + 
+    scale_size_continuous(limits = global_size_limits)
+}
+
+p_GO_yellow   <- plot_enrichment(top_terms_GO_yellow, "GO Enrichment (Yellow Module)")
+p_GO_red      <- plot_enrichment(top_terms_GO_red,    "GO Enrichment (Red Module)")
+p_KEGG_yellow <- plot_enrichment(top_terms_KEGG_yellow, "KEGG Enrichment (Yellow Module)")
+p_KEGG_red    <- plot_enrichment(top_terms_KEGG_red,    "KEGG Enrichment (Red Module)")
+
+combined_plot <- (p_GO_yellow + p_KEGG_yellow + p_GO_red  + p_KEGG_red) +
+  plot_layout(nrow = 2, guides = "collect") &
+  theme(legend.position = "bottom")
+
+combined_plot
+
+```
+
+
+
+
